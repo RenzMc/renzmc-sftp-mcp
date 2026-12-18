@@ -1378,6 +1378,9 @@ export default new OAuthProvider({
 
   // All OAuth tokens are bound to this exact MCP resource.
   resourceMetadata: {
-    resource: MCP_RESOURCE
-  }
+  resource: MCP_RESOURCE,
+  authorization_servers: [
+    "https://renzmc-sftp-mcp.robbykamil10.workers.dev"
+  ]
+}
 });
