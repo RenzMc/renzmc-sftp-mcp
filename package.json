@@ -1,0 +1,18 @@
+{
+  "name": "renzmc-sftp-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "agents": "0.37.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "edgeport": "1.1.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.0"
+  }
+}
