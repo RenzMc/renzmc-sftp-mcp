@@ -6,6 +6,12 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "0da0195aade744188c8c6b2bb79428e7"
+    }
+  ],
   "workers_dev": true,
   "vars": {
     "SFTP_HOST": "game-gnl-jkt3.raznar.net",
