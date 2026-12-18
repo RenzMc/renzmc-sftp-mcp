@@ -1,72 +1,49 @@
-
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
-import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
+import {
+  AuthorizationError,
+  insufficientScope,
+  OAuthProvider,
+} from "@cloudflare/workers-oauth-provider";
 import { connect as connectSftp } from "edgeport/sftp";
+import { env } from "cloudflare:workers";
 import { z } from "zod";
 
 // ============================================================
 // CONFIGURATION
 // ============================================================
 
-const MCP_RESOURCE =
-  "https://renzmc-sftp-mcp.robbykamil10.workers.dev/mcp";
+const BASE_URL = "https://renzmc-sftp-mcp.robbykamil10.workers.dev";
+const MCP_RESOURCE = `${BASE_URL}/mcp`;
+const RESOURCE_METADATA_URL =
+  `${BASE_URL}/.well-known/oauth-protected-resource/mcp`;
 
 const MCP_NAME = "renzmc-sftp-mcp";
-const MCP_VERSION = "2.0.0";
+const MCP_VERSION = "2.1.0";
 
-const SCOPES = [
-  "sftp:read",
-  "sftp:write"
-];
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": [
-    "Accept",
-    "Authorization",
-    "Content-Type",
-    "MCP-Protocol-Version",
-    "Mcp-Session-Id",
-    "Last-Event-Id"
-  ].join(", "),
-  "Access-Control-Expose-Headers": [
-    "Mcp-Session-Id",
-    "MCP-Protocol-Version",
-    "WWW-Authenticate"
-  ].join(", ")
-};
+const SCOPES = ["sftp:read", "sftp:write"];
+const READ_SCOPES = ["sftp:read"];
+const WRITE_SCOPES = ["sftp:read", "sftp:write"];
 
 // ============================================================
-// HTTP HELPERS
+// SHARED HELPERS
 // ============================================================
-
-function withCors(response) {
-  const headers = new Headers(response.headers);
-
-  for (const [key, value] of Object.entries(CORS)) {
-    headers.set(key, value);
-  }
-
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers
-  });
-}
 
 function json(data, status = 200) {
-  return withCors(Response.json(data, { status }));
+  return Response.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
 
 function safeEqual(a, b) {
   const left = new TextEncoder().encode(String(a));
   const right = new TextEncoder().encode(String(b));
 
-  if (left.length !== right.length) {
-    return false;
-  }
+  if (left.length !== right.length) return false;
 
   let difference = 0;
 
@@ -78,13 +55,13 @@ function safeEqual(a, b) {
 }
 
 function escapeHtml(value = "") {
-  return String(value).replace(/[&<>"']/g, character => {
+  return String(value).replace(/[&<>"']/g, (character) => {
     const entities = {
       "&": "&amp;",
       "<": "&lt;",
       ">": "&gt;",
       '"': "&quot;",
-      "'": "&#39;"
+      "'": "&#39;",
     };
 
     return entities[character];
@@ -94,11 +71,7 @@ function escapeHtml(value = "") {
 function htmlResponse(html, headers = {}, status = 200) {
   const responseHeaders = new Headers(headers);
 
-  responseHeaders.set(
-    "Content-Type",
-    "text/html; charset=utf-8"
-  );
-
+  responseHeaders.set("Content-Type", "text/html; charset=utf-8");
   responseHeaders.set("Cache-Control", "no-store");
   responseHeaders.set("X-Content-Type-Options", "nosniff");
   responseHeaders.set("X-Frame-Options", "DENY");
@@ -106,13 +79,99 @@ function htmlResponse(html, headers = {}, status = 200) {
 
   responseHeaders.set(
     "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   );
 
   return new Response(html, {
     status,
-    headers: responseHeaders
+    headers: responseHeaders,
   });
+}
+
+function toolResult(data) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+    structuredContent: data,
+  };
+}
+
+function toolError(name, error) {
+  const message =
+    error instanceof Error ? error.message : "Unknown error";
+
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: `${name}: ${message}`,
+      },
+    ],
+  };
+}
+
+// ============================================================
+// OAUTH TOOL METADATA
+// ============================================================
+
+function oauthToolMeta(scopes) {
+  return {
+    _meta: {
+      securitySchemes: [
+        {
+          type: "oauth2",
+          scopes,
+        },
+      ],
+    },
+  };
+}
+
+function requireScopes(context, requiredScopes) {
+  const grantedScopes = context?.http?.authInfo?.scopes;
+  const granted = Array.isArray(grantedScopes)
+    ? grantedScopes
+    : [];
+
+  const missing = requiredScopes.filter(
+    (scope) => !granted.includes(scope),
+  );
+
+  if (missing.length === 0) {
+    return null;
+  }
+
+  // MCP clients should receive the complete required scope set.
+  const requiredValue = requiredScopes.join(" ");
+  const missingValue = missing.join(" ");
+  const description =
+    `Additional permission required: ${missingValue}`;
+
+  const challenge =
+    `Bearer resource_metadata="${RESOURCE_METADATA_URL}", ` +
+    `error="insufficient_scope", ` +
+    `error_description="${description}", ` +
+    `scope="${requiredValue}"`;
+
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text:
+          `This tool requires additional authorization: ` +
+          `${missingValue}. Reconnect or approve the requested permission in ChatGPT.`,
+      },
+    ],
+    _meta: {
+      "mcp/www_authenticate": [challenge],
+    },
+  };
 }
 
 // ============================================================
@@ -137,16 +196,16 @@ function cleanRelativePath(value = ".") {
 
   const parts = path.split("/").filter(Boolean);
 
-  if (parts.some(part => part === "..")) {
+  if (parts.some((part) => part === "..")) {
     throw new Error("Parent directory traversal is forbidden.");
   }
 
-  return parts.filter(part => part !== ".");
+  return parts.filter((part) => part !== ".");
 }
 
 function absolutePath(path) {
   const parts = path.split("/").filter(Boolean);
-  return "/" + parts.join("/");
+  return `/${parts.join("/")}`;
 }
 
 function isInsideRoot(root, target) {
@@ -154,10 +213,10 @@ function isInsideRoot(root, target) {
     return target.startsWith("/");
   }
 
-  return target === root || target.startsWith(root + "/");
+  return target === root || target.startsWith(`${root}/`);
 }
 
-async function getRoot(sftp, env) {
+async function getRoot(sftp) {
   const rootSetting = env.SFTP_ROOT || ".";
 
   if (
@@ -171,9 +230,8 @@ async function getRoot(sftp, env) {
   return absolutePath(await sftp.realpath(rootSetting));
 }
 
-// Resolve an existing path inside SFTP_ROOT.
-async function resolvePath(sftp, env, relative = ".") {
-  const root = await getRoot(sftp, env);
+async function resolvePath(sftp, relative = ".") {
+  const root = await getRoot(sftp);
   const parts = cleanRelativePath(relative);
 
   const requested = parts.length
@@ -181,7 +239,7 @@ async function resolvePath(sftp, env, relative = ".") {
     : root;
 
   const target = absolutePath(
-    await sftp.realpath(requested)
+    await sftp.realpath(requested),
   );
 
   if (!isInsideRoot(root, target)) {
@@ -191,12 +249,15 @@ async function resolvePath(sftp, env, relative = ".") {
   return {
     root,
     target,
-    relative: parts.join("/") || "."
+    relative: parts.join("/") || ".",
   };
 }
 
-// Resolve a destination whose parent must exist.
-async function resolveDestination(sftp, env, relative) {
+async function resolveDestination(sftp, relative) {
+  if (typeof relative !== "string") {
+    throw new Error("Destination path must be a string.");
+  }
+
   const raw = relative.trim();
   const rawParts = raw.split("/");
 
@@ -205,12 +266,12 @@ async function resolveDestination(sftp, env, relative) {
     raw.startsWith("/") ||
     raw.includes("\\") ||
     raw.includes("\0") ||
-    rawParts.some(part => part === "..") ||
+    rawParts.some((part) => part === "..") ||
     !rawParts[rawParts.length - 1] ||
     rawParts[rawParts.length - 1] === "."
   ) {
     throw new Error(
-      "A valid destination file or directory path is required."
+      "A valid destination file or directory path is required.",
     );
   }
 
@@ -225,8 +286,7 @@ async function resolveDestination(sftp, env, relative) {
 
   const { root, target: parent } = await resolvePath(
     sftp,
-    env,
-    parentRelative
+    parentRelative,
   );
 
   const parentStat = await sftp.stat(parent);
@@ -242,20 +302,18 @@ async function resolveDestination(sftp, env, relative) {
 
   if (exists) {
     const target = absolutePath(
-      await sftp.realpath(candidate)
+      await sftp.realpath(candidate),
     );
 
     if (!isInsideRoot(root, target)) {
       throw new Error("Access outside SFTP_ROOT denied.");
     }
 
-    const attrs = await sftp.stat(target);
-
     return {
       root,
       target,
       exists: true,
-      attrs
+      attrs: await sftp.stat(target),
     };
   }
 
@@ -263,7 +321,7 @@ async function resolveDestination(sftp, env, relative) {
     root,
     target: candidate,
     exists: false,
-    attrs: null
+    attrs: null,
   };
 }
 
@@ -271,7 +329,7 @@ async function resolveDestination(sftp, env, relative) {
 // SFTP CONNECTION
 // ============================================================
 
-function connectionConfig(env) {
+function connectionConfig() {
   const hostname = env.SFTP_HOST;
   const username = env.SFTP_USERNAME;
   const password = env.SFTP_PASSWORD;
@@ -294,12 +352,12 @@ function connectionConfig(env) {
     username,
     password,
     port,
-    timeoutMs: 15000
+    timeoutMs: 15000,
   };
 }
 
-async function withSftp(env, callback) {
-  const sftp = await connectSftp(connectionConfig(env));
+async function withSftp(callback) {
+  const sftp = await connectSftp(connectionConfig());
 
   try {
     return await callback(sftp);
@@ -313,50 +371,19 @@ async function withSftp(env, callback) {
         await sftp[Symbol.asyncDispose]();
       }
     } catch {
-      // Do not hide the original operation error.
+      // Preserve the original operation result or error.
     }
   }
 }
 
 // ============================================================
-// MCP TOOL RESPONSE HELPERS
+// MCP SERVER + TOOL DEFINITIONS
 // ============================================================
 
-function toolResult(data) {
-  return {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(data, null, 2)
-      }
-    ]
-  };
-}
-
-function toolError(name, error) {
-  const message = error instanceof Error
-    ? error.message
-    : "Unknown error";
-
-  return {
-    isError: true,
-    content: [
-      {
-        type: "text",
-        text: `${name}: ${message}`
-      }
-    ]
-  };
-}
-
-// ============================================================
-// MCP SERVER
-// ============================================================
-
-function createServer(env) {
+function createServer() {
   const server = new McpServer({
     name: MCP_NAME,
-    version: MCP_VERSION
+    version: MCP_VERSION,
   });
 
   // ----------------------------------------------------------
@@ -366,20 +393,29 @@ function createServer(env) {
   server.registerTool(
     "sftp_list",
     {
+      title: "List SFTP directory",
       description:
         "List files and directories under SFTP_ROOT.",
       inputSchema: z.object({
         path: z.string().max(512).optional(),
-        limit: z.number().int().min(1).max(200).optional()
-      })
+        limit: z.number().int().min(1).max(200).optional(),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(READ_SCOPES),
     },
-    async ({ path, limit }) => {
+    async ({ path, limit }, context) => {
+      const denied = requireScopes(context, READ_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
+        return await withSftp(async (sftp) => {
           const { root, target } = await resolvePath(
             sftp,
-            env,
-            path || "."
+            path || ".",
           );
 
           const attrs = await sftp.stat(target);
@@ -391,36 +427,38 @@ function createServer(env) {
           const entries = await sftp.list(target);
 
           const visible = entries
-            .filter(entry =>
-              entry.filename !== "." &&
-              entry.filename !== ".."
+            .filter(
+              (entry) =>
+                entry.filename !== "." &&
+                entry.filename !== "..",
             )
-            .sort((a, b) =>
-              Number(Boolean(b.attrs.isDirectory)) -
-              Number(Boolean(a.attrs.isDirectory))
+            .sort(
+              (a, b) =>
+                Number(Boolean(b.attrs.isDirectory)) -
+                Number(Boolean(a.attrs.isDirectory)),
             )
             .slice(0, limit || 100)
-            .map(entry => ({
+            .map((entry) => ({
               name: entry.filename,
               type: entry.attrs.isDirectory
                 ? "directory"
                 : "file",
               size: entry.attrs.size ?? null,
               modified: entry.attrs.mtime ?? null,
-              permissions: entry.attrs.permissions ?? null
+              permissions: entry.attrs.permissions ?? null,
             }));
 
           return toolResult({
             path: target,
             root,
             entries: visible,
-            truncated: entries.length > visible.length
+            truncated: entries.length > visible.length,
           });
         });
       } catch (error) {
         return toolError("sftp_list", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
@@ -430,19 +468,28 @@ function createServer(env) {
   server.registerTool(
     "sftp_stat",
     {
+      title: "Get SFTP file metadata",
       description:
         "Get metadata for a file or directory under SFTP_ROOT.",
       inputSchema: z.object({
-        path: z.string().min(1).max(512)
-      })
+        path: z.string().min(1).max(512),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(READ_SCOPES),
     },
-    async ({ path }) => {
+    async ({ path }, context) => {
+      const denied = requireScopes(context, READ_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
+        return await withSftp(async (sftp) => {
           const { root, target } = await resolvePath(
             sftp,
-            env,
-            path
+            path,
           );
 
           const attrs = await sftp.stat(target);
@@ -455,13 +502,13 @@ function createServer(env) {
               : "file",
             size: attrs.size ?? null,
             modified: attrs.mtime ?? null,
-            permissions: attrs.permissions ?? null
+            permissions: attrs.permissions ?? null,
           });
         });
       } catch (error) {
         return toolError("sftp_stat", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
@@ -471,26 +518,27 @@ function createServer(env) {
   server.registerTool(
     "sftp_read",
     {
+      title: "Read SFTP text file",
       description:
         "Read UTF-8 text files such as latest.log, YAML, JSON and properties. Does not read binary files.",
       inputSchema: z.object({
         path: z.string().min(1).max(512),
-        max_bytes: z.number()
-          .int()
-          .min(1)
-          .max(100000)
-          .optional()
-      })
+        max_bytes: z.number().int().min(1).max(100000).optional(),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(READ_SCOPES),
     },
-    async ({ path, max_bytes }) => {
-      try {
-        return await withSftp(env, async sftp => {
-          const { target } = await resolvePath(
-            sftp,
-            env,
-            path
-          );
+    async ({ path, max_bytes }, context) => {
+      const denied = requireScopes(context, READ_SCOPES);
+      if (denied) return denied;
 
+      try {
+        return await withSftp(async (sftp) => {
+          const { target } = await resolvePath(sftp, path);
           const attrs = await sftp.stat(target);
           const limit = max_bytes || 40000;
 
@@ -503,13 +551,12 @@ function createServer(env) {
             attrs.size > limit
           ) {
             throw new Error(
-              `File too large: ${attrs.size} bytes. Limit: ${limit}.`
+              `File too large: ${attrs.size} bytes. Limit: ${limit}.`,
             );
           }
 
           const content = await sftp.readText(target);
-          const size = new TextEncoder()
-            .encode(content).length;
+          const size = new TextEncoder().encode(content).length;
 
           if (size > limit) {
             throw new Error("File exceeds read limit.");
@@ -518,13 +565,13 @@ function createServer(env) {
           return toolResult({
             path: target,
             size,
-            content
+            content,
           });
         });
       } catch (error) {
         return toolError("sftp_read", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
@@ -534,44 +581,46 @@ function createServer(env) {
   server.registerTool(
     "sftp_find",
     {
+      title: "Find SFTP files",
       description:
         "Search file and directory names recursively under SFTP_ROOT (maximum depth 3 and 500 entries).",
       inputSchema: z.object({
         name_contains: z.string().min(1).max(100),
         path: z.string().max(512).optional(),
-        max_results: z.number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-      })
+        max_results: z.number().int().min(1).max(100).optional(),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(READ_SCOPES),
     },
-    async ({ name_contains, path, max_results }) => {
+    async (
+      { name_contains, path, max_results },
+      context,
+    ) => {
+      const denied = requireScopes(context, READ_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
+        return await withSftp(async (sftp) => {
           const startParts = cleanRelativePath(path || ".");
           const start = startParts.join("/") || ".";
           const needle = name_contains.toLowerCase();
           const max = max_results || 50;
 
-          const queue = [
-            {
-              path: start,
-              depth: 0
-            }
-          ];
-
+          const queue = [{ path: start, depth: 0 }];
           const matches = [];
+
           let examined = 0;
           let truncated = false;
 
           while (queue.length && matches.length < max) {
             const current = queue.shift();
-
             const { target } = await resolvePath(
               sftp,
-              env,
-              current.path
+              current.path,
             );
 
             const entries = await sftp.list(target);
@@ -586,9 +635,10 @@ function createServer(env) {
 
               examined++;
 
-              const child = current.path === "."
-                ? entry.filename
-                : `${current.path}/${entry.filename}`;
+              const child =
+                current.path === "."
+                  ? entry.filename
+                  : `${current.path}/${entry.filename}`;
 
               if (
                 entry.filename.toLowerCase().includes(needle)
@@ -598,7 +648,7 @@ function createServer(env) {
                   type: entry.attrs.isDirectory
                     ? "directory"
                     : "file",
-                  size: entry.attrs.size ?? null
+                  size: entry.attrs.size ?? null,
                 });
               }
 
@@ -609,57 +659,63 @@ function createServer(env) {
               ) {
                 queue.push({
                   path: child,
-                  depth: current.depth + 1
+                  depth: current.depth + 1,
                 });
               }
 
-              if (
-                examined >= 500 ||
-                matches.length >= max
-              ) {
+              if (examined >= 500 || matches.length >= max) {
                 truncated = true;
                 break;
               }
             }
 
-            if (examined >= 500) {
-              break;
-            }
+            if (examined >= 500) break;
           }
 
           return toolResult({
             searched_from: start,
             examined,
             truncated: truncated || queue.length > 0,
-            matches
+            matches,
           });
         });
       } catch (error) {
         return toolError("sftp_find", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
-  // 5. CREATE OR REPLACE UTF-8 TEXT FILE
+  // 5. CREATE / REPLACE UTF-8 TEXT FILE
   // ----------------------------------------------------------
 
   server.registerTool(
     "sftp_write",
     {
+      title: "Write SFTP text file",
       description:
         "Create a UTF-8 text file or replace its complete contents under SFTP_ROOT. Existing files require overwrite=true. Use for YAML, JSON, properties, configs and scripts.",
       inputSchema: z.object({
         path: z.string().min(1).max(512),
         content: z.string().max(100000),
-        overwrite: z.boolean().optional()
-      })
+        overwrite: z.boolean().optional(),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(WRITE_SCOPES),
     },
-    async ({ path, content, overwrite }) => {
+    async ({ path, content, overwrite }, context) => {
+      const denied = requireScopes(context, WRITE_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
-          const byteLength = new TextEncoder()
-            .encode(content).length;
+        return await withSftp(async (sftp) => {
+          const byteLength =
+            new TextEncoder().encode(content).length;
 
           if (byteLength > 100000) {
             throw new Error("Content exceeds 100 KB limit.");
@@ -667,31 +723,22 @@ function createServer(env) {
 
           const destination = await resolveDestination(
             sftp,
-            env,
-            path
+            path,
           );
 
           if (destination.attrs?.isDirectory) {
             throw new Error("Cannot overwrite a directory.");
           }
 
-          if (
-            destination.exists &&
-            overwrite !== true
-          ) {
+          if (destination.exists && overwrite !== true) {
             throw new Error(
-              "File already exists. Set overwrite=true to replace it."
+              "File already exists. Set overwrite=true to replace it.",
             );
           }
 
-          await sftp.writeText(
-            destination.target,
-            content
-          );
+          await sftp.writeText(destination.target, content);
 
-          const updated = await sftp.stat(
-            destination.target
-          );
+          const updated = await sftp.stat(destination.target);
 
           return toolResult({
             success: true,
@@ -699,13 +746,13 @@ function createServer(env) {
               ? "overwritten"
               : "created",
             path: destination.target,
-            size: updated.size ?? byteLength
+            size: updated.size ?? byteLength,
           });
         });
       } catch (error) {
         return toolError("sftp_write", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
@@ -715,15 +762,26 @@ function createServer(env) {
   server.registerTool(
     "sftp_upload",
     {
+      title: "Upload SFTP binary file",
       description:
         "Upload a binary file from base64 data under SFTP_ROOT (maximum decoded size 5 MB). Existing files require overwrite=true.",
       inputSchema: z.object({
         path: z.string().min(1).max(512),
         base64: z.string().max(7000000),
-        overwrite: z.boolean().optional()
-      })
+        overwrite: z.boolean().optional(),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(WRITE_SCOPES),
     },
-    async ({ path, base64, overwrite }) => {
+    async ({ path, base64, overwrite }, context) => {
+      const denied = requireScopes(context, WRITE_SCOPES);
+      if (denied) return denied;
+
       try {
         if (
           base64.length % 4 !== 0 ||
@@ -736,7 +794,7 @@ function createServer(env) {
 
         if (binary.length > 5 * 1024 * 1024) {
           throw new Error(
-            "Binary upload exceeds the 5 MB limit."
+            "Binary upload exceeds the 5 MB limit.",
           );
         }
 
@@ -746,34 +804,25 @@ function createServer(env) {
           bytes[i] = binary.charCodeAt(i);
         }
 
-        return await withSftp(env, async sftp => {
+        return await withSftp(async (sftp) => {
           const destination = await resolveDestination(
             sftp,
-            env,
-            path
+            path,
           );
 
           if (destination.attrs?.isDirectory) {
             throw new Error("Cannot overwrite a directory.");
           }
 
-          if (
-            destination.exists &&
-            overwrite !== true
-          ) {
+          if (destination.exists && overwrite !== true) {
             throw new Error(
-              "File already exists. Set overwrite=true to replace it."
+              "File already exists. Set overwrite=true to replace it.",
             );
           }
 
-          await sftp.writeFile(
-            destination.target,
-            bytes
-          );
+          await sftp.writeFile(destination.target, bytes);
 
-          const updated = await sftp.stat(
-            destination.target
-          );
+          const updated = await sftp.stat(destination.target);
 
           return toolResult({
             success: true,
@@ -781,13 +830,13 @@ function createServer(env) {
               ? "overwritten"
               : "uploaded",
             path: destination.target,
-            size: updated.size ?? bytes.length
+            size: updated.size ?? bytes.length,
           });
         });
       } catch (error) {
         return toolError("sftp_upload", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
@@ -797,19 +846,29 @@ function createServer(env) {
   server.registerTool(
     "sftp_mkdir",
     {
+      title: "Create SFTP directory",
       description:
         "Create a directory under SFTP_ROOT. Its parent directory must already exist.",
       inputSchema: z.object({
-        path: z.string().min(1).max(512)
-      })
+        path: z.string().min(1).max(512),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(WRITE_SCOPES),
     },
-    async ({ path }) => {
+    async ({ path }, context) => {
+      const denied = requireScopes(context, WRITE_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
+        return await withSftp(async (sftp) => {
           const destination = await resolveDestination(
             sftp,
-            env,
-            path
+            path,
           );
 
           if (destination.exists) {
@@ -817,12 +876,12 @@ function createServer(env) {
               return toolResult({
                 success: true,
                 already_exists: true,
-                path: destination.target
+                path: destination.target,
               });
             }
 
             throw new Error(
-              "A file already exists at this path."
+              "A file already exists at this path.",
             );
           }
 
@@ -831,37 +890,44 @@ function createServer(env) {
           return toolResult({
             success: true,
             created: true,
-            path: destination.target
+            path: destination.target,
           });
         });
       } catch (error) {
         return toolError("sftp_mkdir", error);
       }
-    }
+    },
   );
 
   // ----------------------------------------------------------
-  // 8. RENAME / MOVE FILE OR DIRECTORY
+  // 8. RENAME / MOVE
   // ----------------------------------------------------------
 
   server.registerTool(
     "sftp_rename",
     {
+      title: "Rename or move SFTP item",
       description:
         "Rename or move a file or directory under SFTP_ROOT. The destination must not already exist.",
       inputSchema: z.object({
         from: z.string().min(1).max(512),
-        to: z.string().min(1).max(512)
-      })
+        to: z.string().min(1).max(512),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      ...oauthToolMeta(WRITE_SCOPES),
     },
-    async ({ from, to }) => {
+    async ({ from, to }, context) => {
+      const denied = requireScopes(context, WRITE_SCOPES);
+      if (denied) return denied;
+
       try {
-        return await withSftp(env, async sftp => {
-          const source = await resolvePath(
-            sftp,
-            env,
-            from
-          );
+        return await withSftp(async (sftp) => {
+          const source = await resolvePath(sftp, from);
 
           if (source.target === source.root) {
             throw new Error("Cannot rename SFTP_ROOT.");
@@ -869,35 +935,37 @@ function createServer(env) {
 
           const destination = await resolveDestination(
             sftp,
-            env,
-            to
+            to,
           );
 
           if (destination.exists) {
             throw new Error(
-              "Destination already exists. Rename cancelled to prevent accidental replacement."
+              "Destination already exists. Rename cancelled to prevent accidental replacement.",
             );
           }
 
           await sftp.rename(
             source.target,
-            destination.target
+            destination.target,
           );
 
           return toolResult({
             success: true,
             from: source.target,
-            to: destination.target
+            to: destination.target,
           });
         });
       } catch (error) {
         return toolError("sftp_rename", error);
       }
-    }
+    },
   );
 
   return server;
 }
+
+// Create the MCP handler once at module scope.
+const mcpHandler = createMcpHandler(createServer);
 
 // ============================================================
 // OAUTH CONSENT PAGE
@@ -905,7 +973,7 @@ function createServer(env) {
 
 function consentPage(details, handle, errorMessage = "") {
   const clientName = escapeHtml(
-    details.clientName || "Unknown application"
+    details.clientName || "Unknown application",
   );
 
   const clientDomain = details.clientDomain
@@ -913,7 +981,7 @@ function consentPage(details, handle, errorMessage = "") {
     : "Unverified client domain";
 
   const redirectHost = escapeHtml(
-    details.redirectHost || "Unknown destination"
+    details.redirectHost || "Unknown destination",
   );
 
   const requestedScopes = Array.isArray(details.scope)
@@ -921,17 +989,24 @@ function consentPage(details, handle, errorMessage = "") {
     : [];
 
   const scopeHtml = requestedScopes.length
-    ? requestedScopes.map(scope =>
-        `<li>${escapeHtml(scope)}</li>`
-      ).join("")
+    ? requestedScopes
+        .map((scope) => `<li>${escapeHtml(scope)}</li>`)
+        .join("")
     : "<li>No additional scopes</li>";
 
-  const scopeInputs = requestedScopes.map(scope =>
-    `<input type="hidden" name="scope" value="${escapeHtml(scope)}">`
-  ).join("");
+  const scopeInputs = requestedScopes
+    .map(
+      (scope) =>
+        `<input type="hidden" name="scope" value="${escapeHtml(scope)}">`,
+    )
+    .join("");
 
   const errorHtml = errorMessage
     ? `<p class="error">${escapeHtml(errorMessage)}</p>`
+    : "";
+
+  const loopbackWarning = details.redirectIsLoopback
+    ? '<p class="warning">This application redirects to a local device.</p>'
     : "";
 
   return `<!DOCTYPE html>
@@ -956,7 +1031,7 @@ function consentPage(details, handle, errorMessage = "") {
 
     main {
       width: 100%;
-      max-width: 430px;
+      max-width: 440px;
       padding: 28px;
       background: #191b20;
       border: 1px solid #30333b;
@@ -979,7 +1054,9 @@ function consentPage(details, handle, errorMessage = "") {
       color: #ddd;
     }
 
-    li { margin: 8px 0; }
+    li {
+      margin: 8px 0;
+    }
 
     label {
       display: block;
@@ -1023,13 +1100,19 @@ function consentPage(details, handle, errorMessage = "") {
       border-radius: 8px;
     }
 
+    .warning {
+      padding: 10px;
+      color: #ffe3a3;
+      background: #40341c;
+      border-radius: 8px;
+    }
+
     .muted {
       font-size: 12px;
       color: #8e929c;
     }
   </style>
 </head>
-
 <body>
   <main>
     <h1>RenzMc SFTP</h1>
@@ -1040,7 +1123,13 @@ function consentPage(details, handle, errorMessage = "") {
     </p>
 
     <p>Client domain: ${clientDomain}</p>
-    <p>Authorization redirect destination: ${redirectHost}</p>
+
+    <p>
+      Authorization redirect destination:
+      ${redirectHost}
+    </p>
+
+    ${loopbackWarning}
 
     <p>Requested permissions:</p>
 
@@ -1100,27 +1189,19 @@ function consentPage(details, handle, errorMessage = "") {
 // OAUTH AUTHORIZATION HANDLER
 // ============================================================
 
-async function handleAuthorization(request, env) {
-  const oauth = env.OAUTH_PROVIDER;
+async function handleAuthorization(request, workerEnv) {
+  const oauth = workerEnv.OAUTH_PROVIDER;
 
   try {
-    // GET: Start OAuth authorization and display consent.
+    // GET: Start OAuth authorization and show consent page.
     if (request.method === "GET") {
-      const authRequest = await oauth.parseAuthRequest(
-        request
-      );
-
-      const details = await oauth.describeConsent(
-        authRequest
-      );
-
-      const consent = await oauth.beginConsent(
-        authRequest
-      );
+      const authRequest = await oauth.parseAuthRequest(request);
+      const details = await oauth.describeConsent(authRequest);
+      const consent = await oauth.beginConsent(authRequest);
 
       return htmlResponse(
         consentPage(details, consent.handle),
-        consent.headers
+        consent.headers,
       );
     }
 
@@ -1130,62 +1211,46 @@ async function handleAuthorization(request, env) {
 
       const handle = String(form.get("handle") || "");
       const decision = String(
-        form.get("decision") || ""
+        form.get("decision") || "",
       );
 
       if (!handle) {
         return new Response(
           "Invalid authorization request.",
-          { status: 400 }
+          { status: 400 },
         );
       }
 
       if (decision !== "approve") {
         const denied = await oauth.denyConsent(
           request,
-          handle
+          handle,
         );
 
         return new Response(null, {
           status: 302,
-          headers: denied.headers
+          headers: denied.headers,
         });
       }
 
       const suppliedPassword = String(
-        form.get("access_password") || ""
+        form.get("access_password") || "",
       );
 
-      const expectedPassword = env.MCP_LOGIN_PASSWORD;
+      const expectedPassword = workerEnv.MCP_LOGIN_PASSWORD;
 
       if (!expectedPassword) {
         return new Response(
           "MCP_LOGIN_PASSWORD is not configured.",
-          { status: 503 }
+          { status: 503 },
         );
       }
 
-      if (
-        !safeEqual(
-          suppliedPassword,
-          expectedPassword
-        )
-      ) {
+      if (!safeEqual(suppliedPassword, expectedPassword)) {
         return htmlResponse(
-          `<!DOCTYPE html>
-          <html>
-          <head>
-            <meta charset="UTF-8">
-            <title>Authorization failed</title>
-          </head>
-          <body>
-            <h2>Incorrect password</h2>
-            <p>The authorization was not approved.</p>
-            <p>Return to ChatGPT and restart the connection.</p>
-          </body>
-          </html>`,
+          "<!doctype html><html><head><meta charset=\"utf-8\"><title>Authorization failed</title></head><body><h2>Incorrect password</h2><p>Authorization was not approved. Return to ChatGPT and restart the connection.</p></body></html>",
           {},
-          401
+          401,
         );
       }
 
@@ -1193,106 +1258,75 @@ async function handleAuthorization(request, env) {
         request,
         handle,
         {
-          scope: form.getAll("scope").map(String)
-        }
+          scope: form.getAll("scope").map(String),
+        },
       );
 
       const { redirectTo } =
         await oauth.completeAuthorization({
           request: approved.request,
-
-          // Single owner account.
           userId: "renzmc-owner",
-
           metadata: {},
-
           scope: approved.request.scope,
-
           props: {
-            userId: "renzmc-owner"
-          }
+            userId: "renzmc-owner",
+          },
         });
 
-      const headers = new Headers(approved.headers);
-
-      headers.set("Location", redirectTo);
+      approved.headers.set("Location", redirectTo);
 
       return new Response(null, {
         status: 302,
-        headers
+        headers: approved.headers,
       });
     }
 
     return new Response("Method not allowed.", {
       status: 405,
       headers: {
-        Allow: "GET, POST"
-      }
+        Allow: "GET, POST",
+      },
     });
   } catch (error) {
-    // The OAuth provider supplies safe redirects when the
-    // authorization request has already been validated.
-    if (
-      error &&
-      typeof error === "object" &&
-      typeof error.redirectTo === "string"
-    ) {
-      return Response.redirect(
-        error.redirectTo,
-        302
+    if (error instanceof AuthorizationError) {
+      if (error.redirectTo) {
+        return Response.redirect(error.redirectTo, 302);
+      }
+
+      return new Response(
+        error.description || "Invalid OAuth request.",
+        {
+          status: 400,
+          headers: {
+            "Cache-Control": "no-store",
+          },
+        },
       );
     }
 
     return new Response(
       "OAuth authorization failed. Restart the connection and try again.",
       {
-        status: 400,
+        status: 500,
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store"
-        }
-      }
+          "Cache-Control": "no-store",
+        },
+      },
     );
   }
 }
 
 // ============================================================
-// MCP HTTP HANDLER
-// ============================================================
-
-const apiHandler = {
-  async fetch(request, env, ctx) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: CORS
-      });
-    }
-
-    const handler = createMcpHandler(
-      () => createServer(env)
-    );
-
-    const response = await handler(
-      request,
-      env,
-      ctx
-    );
-
-    return withCors(response);
-  }
-};
-
-// ============================================================
-// DEFAULT HTTP HANDLER
+// DEFAULT HANDLER
 // ============================================================
 
 const defaultHandler = {
-  async fetch(request, env) {
+  async fetch(request, workerEnv) {
     const url = new URL(request.url);
 
     if (url.pathname === "/authorize") {
-      return handleAuthorization(request, env);
+      return handleAuthorization(request, workerEnv);
     }
 
     if (
@@ -1303,14 +1337,14 @@ const defaultHandler = {
         status: "ok",
         service: MCP_NAME,
         version: MCP_VERSION,
-        authentication: "OAuth 2.1",
+        authentication: "OAuth 2.1 + PKCE S256",
         oauth_configured: Boolean(
-          env.MCP_LOGIN_PASSWORD
+          workerEnv.MCP_LOGIN_PASSWORD,
         ),
         sftp_configured: Boolean(
-          env.SFTP_HOST &&
-          env.SFTP_USERNAME &&
-          env.SFTP_PASSWORD
+          workerEnv.SFTP_HOST &&
+          workerEnv.SFTP_USERNAME &&
+          workerEnv.SFTP_PASSWORD,
         ),
         tools: [
           "sftp_list",
@@ -1320,31 +1354,32 @@ const defaultHandler = {
           "sftp_write",
           "sftp_upload",
           "sftp_mkdir",
-          "sftp_rename"
-        ]
+          "sftp_rename",
+        ],
       });
     }
 
-    if (url.pathname === "/") {
+    if (
+      url.pathname === "/" &&
+      request.method === "GET"
+    ) {
       return json({
         name: MCP_NAME,
         version: MCP_VERSION,
         description: "RenzMc SFTP MCP Server",
         transport: "Streamable HTTP",
         endpoint: "/mcp",
-        authentication: "OAuth 2.1 + PKCE",
+        authentication: "OAuth 2.1 + PKCE S256",
         oauth: {
           authorize: "/authorize",
           token: "/oauth/token",
-          registration: "/oauth/register"
-        }
+          registration: "/oauth/register",
+        },
       });
     }
 
-    return new Response("Not Found", {
-      status: 404
-    });
-  }
+    return new Response("Not Found", { status: 404 });
+  },
 };
 
 // ============================================================
@@ -1352,35 +1387,37 @@ const defaultHandler = {
 // ============================================================
 
 export default new OAuthProvider({
-  // Protected MCP endpoint.
   apiRoute: "/mcp",
 
-  apiHandler,
+  apiHandler: {
+    fetch(request, workerEnv, ctx) {
+      if (!ctx.auth.scope.includes("sftp:read")) {
+        return insufficientScope(
+          ctx.auth,
+          ["sftp:read"],
+        );
+      }
 
-  // Application-owned login and consent page.
+      return mcpHandler(request, workerEnv, ctx);
+    },
+  },
+
   defaultHandler,
 
-  // OAuth endpoints.
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/oauth/token",
-
-  // Dynamic Client Registration.
   clientRegistrationEndpoint: "/oauth/register",
 
-  // OAuth permissions.
   scopesSupported: SCOPES,
 
-  // Require both read and write permissions.
-  requiredScopes: SCOPES,
+  // Minimum scope required for basic MCP access.
+  requiredScopes: ["sftp:read"],
 
-  // Enable Client ID Metadata Documents (CIMD).
+  // ChatGPT uses DCR, not CIMD.
   clientIdMetadataDocumentEnabled: false,
 
-  // All OAuth tokens are bound to this exact MCP resource.
   resourceMetadata: {
-  resource: MCP_RESOURCE,
-  authorization_servers: [
-    "https://renzmc-sftp-mcp.robbykamil10.workers.dev"
-  ]
-}
+    resource: MCP_RESOURCE,
+    authorization_servers: [BASE_URL],
+  },
 });
