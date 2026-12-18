@@ -6,5 +6,10 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
-  "workers_dev": true
+  "workers_dev": true,
+  "vars": {
+    "SFTP_HOST": "game-gnl-jkt3.raznar.net",
+    "SFTP_PORT": "2022",
+    "SFTP_ROOT": "."
+  }
 }
