@@ -1,0 +1,7 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "renzmc-sftp-mcp",
+  "main": "./src/index.js",
+  "compatibility_date": "2026-12-18",
+  "workers_dev": true
+}
