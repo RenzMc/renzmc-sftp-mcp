@@ -1374,7 +1374,7 @@ export default new OAuthProvider({
   requiredScopes: SCOPES,
 
   // Enable Client ID Metadata Documents (CIMD).
-  clientIdMetadataDocumentEnabled: true,
+  clientIdMetadataDocumentEnabled: false,
 
   // All OAuth tokens are bound to this exact MCP resource.
   resourceMetadata: {
